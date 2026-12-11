@@ -4,12 +4,16 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "isycofeedback"
-version = "0.1.0"
-description = "A repository-agnostic surface for running, verifying, repairing, and contributing fixes"
+version = "2.0.0a1"
+description = "Bounded execution, repair, review and independently verifiable evidence"
 readme = "README.md"
-requires-python = ">=3.10"
-license = { text = "MIT" }
+requires-python = ">=3.11"
+license = { file = "LICENSE" }
 dependencies = ["PyYAML>=6.0"]
+
+[project.optional-dependencies]
+pdf = ["pypdf>=4"]
+dev = ["pytest>=8", "build>=1"]
 
 [project.scripts]
 isycofeedback = "isycofeedback.cli:main"

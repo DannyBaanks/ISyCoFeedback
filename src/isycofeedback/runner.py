@@ -5,6 +5,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 import subprocess
 import time
+import os
+import signal
 
 
 @dataclass(frozen=True)
@@ -24,29 +26,50 @@ class CommandResult:
         return asdict(self)
 
 
+def _stop_process_tree(process: subprocess.Popen) -> None:
+    if os.name == 'posix':
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    else:
+        try:
+            subprocess.run(['taskkill', '/PID', str(process.pid), '/T', '/F'],
+                           capture_output=True, timeout=5, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            process.kill()
+    process.wait(timeout=5)
+
+
 def run_command(command: str, cwd: Path, timeout_seconds: float = 60.0) -> CommandResult:
     """Run one declared command with a hard timeout and captured streams."""
     started = datetime.now(timezone.utc)
     start_clock = time.monotonic()
-    try:
-        completed = subprocess.run(
+    process = subprocess.Popen(
             command,
             cwd=cwd,
             shell=True,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout_seconds,
-            check=False,
+            start_new_session=os.name == 'posix',
         )
-        exit_code = completed.returncode
-        stdout = completed.stdout
-        stderr = completed.stderr
+    try:
+        stdout, stderr = process.communicate(timeout=timeout_seconds)
+        exit_code = process.returncode
         timed_out = False
     except subprocess.TimeoutExpired as error:
+        _stop_process_tree(process)
         exit_code = None
-        stdout = _as_text(error.stdout)
-        stderr = _as_text(error.stderr)
+        try:
+            stdout, stderr = process.communicate(timeout=1)
+        except subprocess.TimeoutExpired:
+            stdout = _as_text(error.stdout)
+            stderr = _as_text(error.stderr)
         timed_out = True
+    except BaseException:
+        _stop_process_tree(process)
+        raise
 
     ended = datetime.now(timezone.utc)
     duration_ms = int((time.monotonic() - start_clock) * 1000)

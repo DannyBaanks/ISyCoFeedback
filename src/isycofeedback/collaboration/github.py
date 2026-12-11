@@ -4,7 +4,6 @@ from typing import Any
 
 
 def build_issue_payload(project: str, git_head: str, receipt: dict[str, Any]) -> dict[str, str]:
-    result = receipt.get("result", {})
     return {
         "title": f"Failure in {project}",
         "body": _body(
@@ -17,7 +16,6 @@ def build_issue_payload(project: str, git_head: str, receipt: dict[str, Any]) ->
 
 
 def build_pr_payload(project: str, git_head: str, receipt: dict[str, Any], verified: bool) -> dict[str, object]:
-    result = receipt.get("result", {})
     status = "VERIFIED" if verified else "UNVERIFIED"
     return {
         "title": f"Fix: {project} failure",

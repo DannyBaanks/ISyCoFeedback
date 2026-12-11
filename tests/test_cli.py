@@ -13,7 +13,7 @@ def test_init_creates_small_manifest_without_inventing_commands(tmp_path: Path, 
     assert "commands:" in manifest
 
 
-def test_capabilities_reports_only_declared_commands(tmp_path: Path, capsys) -> None:
+def test_capabilities_reports_declared_commands_and_bounded_repair(tmp_path: Path, capsys) -> None:
     (tmp_path / ".isycofeedback.yml").write_text(
         "version: 1\nproject:\n  name: Fixture\ncommands:\n  test: echo ok\n",
         encoding="utf-8",
@@ -27,9 +27,8 @@ def test_capabilities_reports_only_declared_commands(tmp_path: Path, capsys) -> 
         "VERIFY       NO",
         "REPRODUCE    NO",
         "RETRY        YES (3)",
-        "REPAIR       NO",
+        "REPAIR       YES (proposal + allowlist)",
         "ISSUE        NO",
-        "FORK         NO",
         "PR           NO",
     ]
 

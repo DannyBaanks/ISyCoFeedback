@@ -10,9 +10,7 @@ import sys
 from isycofeedback.diagnostics import diagnose
 from isycofeedback.collaboration.github import build_issue_payload, build_pr_payload
 from isycofeedback.manifest import MANIFEST_NAME, ManifestError, load_manifest
-from isycofeedback.receipts import create_receipt, redact, save_receipt
-from isycofeedback.retry import retry_command
-from isycofeedback.runner import run_command
+from isycofeedback.workflow import Workflow
 
 
 CAPABILITY_ORDER = (
@@ -23,7 +21,6 @@ CAPABILITY_ORDER = (
     ("retry", "RETRY"),
     ("repair", "REPAIR"),
     ("issue", "ISSUE"),
-    ("fork", "FORK"),
     ("pr", "PR"),
 )
 
@@ -41,9 +38,30 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "capabilities":
         return _capabilities(args.path, args.manifest)
     if args.command in {"run", "test", "verify", "reproduce"}:
-        return _execute(args.command, args.path, args.manifest, args.evidence_path)
+        return _execute(args.command, args.path, args.manifest, args.evidence_path, args.run_id)
     if args.command == "retry":
-        return _retry(args.path, args.manifest, args.evidence_path)
+        return _retry(args.path, args.manifest, args.evidence_path, args.run_id)
+    if args.command == 'repair':
+        return _repair(args)
+    if args.command in {'history', 'recover'}:
+        workflow = Workflow(args.path, args.evidence_path)
+        print(json.dumps(workflow.history() if args.command == 'history' else workflow.recover(), indent=2))
+        return 0
+    if args.command == 'audit':
+        from .audit import audit_evidence
+        valid, errors, head = audit_evidence(args.evidence_path or args.path, args.expected_head)
+        print('VALID' if valid else 'INVALID')
+        for error in errors:
+            print(error)
+        if head:
+            print(f'HEAD {head}')
+        return 0 if valid else 1
+    if args.command == 'demo':
+        from .demo import run_demo
+        return run_demo(args.output)
+    if args.command == 'document-demo':
+        from .documents.cli import demo
+        return demo()
     if args.command in {"issue", "pr"}:
         return _collaboration(args.command, args.path, args.dry_run, args.manifest, args.evidence_path)
     parser.error(f"unsupported command: {args.command}")
@@ -58,6 +76,23 @@ def _parser() -> argparse.ArgumentParser:
         command.add_argument("--manifest", type=Path)
         if name in {"run", "test", "verify", "retry", "reproduce"}:
             command.add_argument("--evidence-path", type=Path)
+            command.add_argument('--run-id')
+    repair = subparsers.add_parser('repair', help='verify and apply an explicitly supplied bounded patch proposal')
+    repair.add_argument('--path', type=Path, default=Path.cwd())
+    repair.add_argument('--manifest', type=Path)
+    repair.add_argument('--evidence-path', type=Path)
+    repair.add_argument('--run-id')
+    repair.add_argument('--patch-file', type=Path, required=True)
+    repair.add_argument('--allow', action='append', default=[])
+    for name in ('history', 'recover', 'audit'):
+        command = subparsers.add_parser(name)
+        command.add_argument('--path', type=Path, default=Path.cwd())
+        command.add_argument('--evidence-path', type=Path)
+        if name == 'audit':
+            command.add_argument('--expected-head')
+    demo = subparsers.add_parser('demo')
+    demo.add_argument('--output', type=Path)
+    subparsers.add_parser('document-demo')
     for name in ("issue", "pr"):
         command = subparsers.add_parser(name)
         command.add_argument("--path", type=Path, default=Path.cwd())
@@ -106,12 +141,15 @@ def _capabilities(repository: Path, manifest_path: Path | None = None) -> int:
         if key == "retry":
             print(f"{label:<12} YES ({manifest.max_attempts})")
             continue
+        if key == 'repair':
+            print(f"{label:<12} {'YES (proposal + allowlist)' if 'test' in manifest.commands else 'NO'}")
+            continue
         enabled = key in manifest.commands or github.get({"issue": "issues", "pr": "pull_requests"}.get(key, key), False)
         print(f"{label:<12} {'YES' if enabled else 'NO'}")
     return 0
 
 
-def _execute(action: str, repository: Path, manifest_path: Path | None = None, evidence_path: Path | None = None) -> int:
+def _execute(action: str, repository: Path, manifest_path: Path | None = None, evidence_path: Path | None = None, run_id: str | None = None) -> int:
     try:
         manifest = load_manifest(repository, manifest_path)
     except ManifestError as error:
@@ -122,13 +160,14 @@ def _execute(action: str, repository: Path, manifest_path: Path | None = None, e
         print(f"UNSUPPORTED_CAPABILITY  {action}")
         return 1
     secrets = _secret_values(manifest)
-    result = run_command(command, repository)
-    receipt = save_receipt(evidence_path or repository, create_receipt(action, result, secrets))
-    print(f"{action.upper()}  {result.verdict}")
-    print(f"Receipt: {receipt}")
-    if result.stderr:
-        print(redact(result.stderr, secrets), file=sys.stderr, end="")
-    return 0 if result.verdict == "PASS" else 1
+    workflow = Workflow(repository, evidence_path)
+    result = workflow.run(command, run_id=run_id, max_attempts=1, secrets=secrets, action=action)
+    print(f"{action.upper()}  {'FAIL' if result.verdict == 'REPAIR_EXHAUSTED' else result.verdict}")
+    print(f"Run: {result.run_id}\nReceipt: {result.receipt_path}")
+    attempts = workflow.attempts(result.run_id)
+    if attempts and attempts[-1]['result'] and attempts[-1]['result']['stderr']:
+        print(attempts[-1]['result']['stderr'], file=sys.stderr, end='')
+    return 0 if result.verdict == 'PASS' else 1
 
 
 def _secret_values(manifest) -> list[str]:
@@ -136,7 +175,7 @@ def _secret_values(manifest) -> list[str]:
     return [os.environ[name] for name in manifest.secret_env if os.environ.get(name)]
 
 
-def _retry(repository: Path, manifest_path: Path | None = None, evidence_path: Path | None = None) -> int:
+def _retry(repository: Path, manifest_path: Path | None = None, evidence_path: Path | None = None, run_id: str | None = None) -> int:
     try:
         manifest = load_manifest(repository, manifest_path)
     except ManifestError as error:
@@ -147,12 +186,31 @@ def _retry(repository: Path, manifest_path: Path | None = None, evidence_path: P
         print("UNSUPPORTED_CAPABILITY  test")
         return 1
     secrets = _secret_values(manifest)
-    retry_result = retry_command(command, repository, manifest.max_attempts)
-    for number, result in enumerate(retry_result.attempts, start=1):
-        save_receipt(evidence_path or repository, create_receipt("retry", result, secrets))
-        print(f"ATTEMPT {number}/{manifest.max_attempts}  {result.verdict}")
-    print(f"{retry_result.final_verdict}")
-    return 0 if retry_result.final_verdict == "PASS" else 1
+    workflow = Workflow(repository, evidence_path)
+    result = workflow.run(command, run_id=run_id, max_attempts=manifest.max_attempts, secrets=secrets, action='retry')
+    for attempt in workflow.attempts(result.run_id):
+        verdict = attempt['result']['verdict'] if attempt['result'] else 'UNKNOWN'
+        print(f"ATTEMPT {attempt['number']}/{manifest.max_attempts}  {verdict}")
+    print(f'{result.verdict}\nRun: {result.run_id}')
+    return 0 if result.verdict == 'PASS' else 1
+
+
+def _repair(args) -> int:
+    try:
+        manifest = load_manifest(args.path, args.manifest)
+        if 'test' not in manifest.commands:
+            print('UNSUPPORTED_CAPABILITY  test')
+            return 1
+        patches = json.loads(args.patch_file.read_text(encoding='utf-8'))
+        result = Workflow(args.path, args.evidence_path).run(
+            manifest.commands['test'], run_id=args.run_id, max_attempts=manifest.max_attempts,
+            allowed_paths=tuple(args.allow), provider=lambda attempt, failure: patches,
+            secrets=_secret_values(manifest), action='repair')
+    except (ManifestError, ValueError, OSError) as error:
+        print(f'REPAIR_ERROR  {error}')
+        return 1
+    print(f'REPAIR {result.verdict}\nRun: {result.run_id}\nAttempts: {result.attempts}\nReceipt: {result.receipt_path}')
+    return 0 if result.verdict == 'PASS' else 1
 
 
 def _collaboration(
@@ -191,7 +249,7 @@ def _collaboration(
 def _print_menu() -> None:
     print("ISyCoFeedback")
     print("─────────────────────────")
-    print("\n[1] Run\n[2] Test\n[3] Verify\n[4] Retry\n[5] Diagnose\n[6] Reproduce\n[7] Repair\n[8] Save evidence\n[9] Open issue\n[F] Fork\n[P] Pull request\n[Q] Quit")
+    print('run · test · verify · retry · reproduce · repair\nhistory · recover · audit · demo · document-demo\nissue --dry-run · pr --dry-run\nUse --help for arguments.')
 
 
 if __name__ == "__main__":
